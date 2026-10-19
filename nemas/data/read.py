@@ -1,32 +1,3 @@
-import polars as pl
-from pathlib import Path
-from datetime import datetime
-from ..config.config import TABLE_CONFIG
-
-
-def read_data(
-    tables: str | list[str],
-    start_date: datetime,
-    end_date: datetime = None,
-    columns: list[str] | dict[str, list[str]] = None,
-    schemas: dict | dict[str, dict] = None,
-    filters: pl.Expr | dict[str, pl.Expr] = None,
-) -> dict[str, pl.DataFrame]:
-    """
-    Return a dict of table_name -> pl.DataFrame for all tables in TABLE_CONFIG.
-    This is a convenience function for interactive exploration, but is not
-    intended for production use (which should instead read the partitioned
-    Parquet store).
-    """
-    data = {}
-    for table_name in TABLE_CONFIG:
-        table_dir = Path('parquet') / table_name.lower()
-        if not table_dir.exists():
-            continue
-        data[table_name] = pl.read_parquet(table_dir)
-    return data
-
-
 """
 Efficient reads from a year/month-partitioned Parquet dataset.
 
@@ -40,61 +11,53 @@ Requirements:
 """
 
 from __future__ import annotations
-from datetime import datetime, timedelta
+
+from pathlib import Path
+import polars as pl
 import duckdb
 
+from ..config import table_exists, get_table_config
+from .partition import partition_ts_filters
 
-def part_ts_filters(
+
+def read_data(
+    table: str,
     start_date: str,
-    end_date: str,
-    ts_col: str,
-) -> str:
+    end_date: str = None,
+    data_dir: str = None,
+    columns: list[str] = None,
+    filters: pl.Expr = None,
+) -> pl.DataFrame | None:
     """
-    Generate a SQL WHERE clause for filtering year/month partitions
-    and the timestamp column.
+    Return table data from partitioned parquet store.
     """
-    # convert to datetime
-    start_ts = datetime.strptime(start_date, "%Y-%m-%d")
-    end_ts = datetime.strptime(end_date, "%Y-%m-%d")
+    if not table_exists(table):
+        raise ValueError(f'Table `{table}` not cached')
 
-    # get year/month start/end
-    start_year = start_ts.year
-    start_month = start_ts.month
-    end_year = (end_ts - timedelta(milliseconds=1)).year
-    end_month = (end_ts - timedelta(milliseconds=1)).month
+    table_dir = Path(data_dir) / table.lower()
+    if not table_dir.exists():
+        return None
 
-    # create filter for year/month partitions
-    if start_year == end_year:
-        part_filter = f"""
-            year = {start_year}
-            AND month >= {start_month}
-            AND month <= {end_month}
-        """
-    elif start_year == end_year - 1:
-        part_filter = f"""
-            (year = {start_year} AND month >= {start_month})
-            OR (year = {end_year} AND month <= {end_month})
-        """
-    else:
-        part_filter = f"""
-            (year = {start_year} AND month >= {start_month})
-            OR (year > {start_year} AND year < {end_year})
-            OR (year = {end_year} AND month <= {end_month})
-        """
+    partition_col = get_table_config(table).get('partition_col')
 
-    # timestamp filter for the ts_col
-    ts_filter = f"{ts_col} >= '{start_date}' AND {ts_col} < '{end_date}'"
-
-    return f'({part_filter}) AND ({ts_filter})'
+    df = read_duckdb(
+        base_path=table_dir,
+        start_date=start_date,
+        end_date=end_date,
+        partition_col=partition_col,
+        data_cols=columns,
+        where_filter=filters,
+    ).pl()
+    return df
 
 
 def read_duckdb(
     base_path: str,
     start_date: str,
     end_date: str,
-    ts_col: str,
-    cols: list[str] | None = None,
-    where_filter: str | None = None,
+    partition_col: str,
+    data_cols: list[str] | None = None,
+    where_filters: str | None = None,
 ) -> duckdb.DuckDBPyRelation:
     """
     Query a hive-partitioned Parquet dataset with DuckDB.
@@ -103,14 +66,14 @@ def read_duckdb(
     materialize, or keep chaining SQL-like operations, or .fetchmany(n) /
     iterate for streaming instead of loading the full result at once.
     """
-    qry_cols = ', '.join(f"'{c}'" for c in cols) if cols else '*'
-    where = part_ts_filters(
+    qry_cols = ', '.join(f"'{c}'" for c in data_cols) if data_cols else '*'
+    where = partition_ts_filters(
         start_date=start_date,
         end_date=end_date,
-        ts_col=ts_col,
+        ts_col=partition_col,
     )
-    if where_filter:
-        where += f'\n   AND ({where_filter})'
+    if where_filters:
+        where += f'\n   AND ({where_filters})'
 
     query = f"""
         SELECT {qry_cols}
@@ -127,13 +90,13 @@ def read_duckdb(
 if __name__ == '__main__':
     path = 'demo_data'
 
-    # lay read
+    # lazy read
     result = read_duckdb(
         path,
         start_date='2025-01-01',
         end_date='2026-01-01',
-        ts_col='ts',
-        cols=['id', 'value'],
+        partition_col='ts',
+        data_cols=['id', 'value'],
     )
 
     # materialize as a Polars DataFrame

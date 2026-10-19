@@ -1,8 +1,10 @@
-import polars as pl
 import requests
+import polars as pl
 from pathlib import Path
 
+from ..utils import merge_dicts
 from .web import get_url
+from .parse import parse_zip
 
 
 FILEPATH_TEMPLATE = {
@@ -29,6 +31,9 @@ def get_filepath(
     year: int,
     month: int,
 ) -> str:
+    """
+    Get filepath for a given source type, year, and month.
+    """
     return FILEPATH_TEMPLATE[source_type].format(year=year, month=month)
 
 
@@ -38,6 +43,9 @@ def get_filename_pattern(
     year: int,
     month: int,
 ) -> str:
+    """
+    Get filename regex pattern.
+    """
     return FILENAME_TEMPLATE[source_type].format(
         file_mask=file_mask, year=year, month=month
     )
@@ -50,6 +58,9 @@ def get_table_files(
     year: int,
     month: int,
 ) -> pl.DataFrame:
+    """
+    Extract table file urls from input webpage urls.
+    """
     filename_pattern = get_filename_pattern(source_type, file_mask, year, month)
     df = df_url.filter(pl.col('filename').str.contains(filename_pattern))
     return df
@@ -62,25 +73,29 @@ def get_sources(
     data_dir: str = None,
     session: requests.Session = None,
 ) -> list[str]:
+    """
+    Get list of source files from local or website urls.
+    """
     file_mask = table_config['file_mask']
+    source_type = 'mmsdm'  # TODO: hardcoded for now, but could be made configurable
     filepath = get_filepath(
-        source_type='mmsdm',
+        source_type=source_type,
         year=year,
         month=month,
     )
     df_url = get_url(filepath, session=session, url_only=False, cache=True)
     df_files = get_table_files(
         df_url=df_url,
-        source_type='mmsdm',
+        source_type=source_type,
         file_mask=file_mask,
         year=year,
         month=month,
     )
     sources = []
-    for file in df_files['filename']:
+    for file, url in zip(df_files['filename'], df_files['url']):
         in_zip_dir = False
         if data_dir is not None:
-            source = Path(data_dir, f'_zips/{year}/{month:02}/{file}')
+            source = Path(data_dir, f'_{source_type}/{year}/{month:02}/{file}')
             # exists in zip dir
             if source.exists():
                 in_zip_dir = True
@@ -89,6 +104,30 @@ def get_sources(
             sources.append(source)
         else:
             # get from nemweb
-            url = get_url(file)
-            sources.append(url.item(0, 'url'))
+            sources.append(url)
     return sources
+
+
+def get_data_by_month(
+    table_config: str,
+    year: int,
+    month: int,
+    ts_to_start: bool = False,
+    data_dir: str | Path = None,
+    save_zip: bool = False,
+    session: requests.Session = None,
+) -> dict[str, pl.DataFrame]:
+    """
+    Get data for the specified table and year/month.
+    """
+    data = {}
+    for source in get_sources(table_config, year, month, data_dir, session):
+        print(f'Processing {source}...')  # xxx
+        zip_path = None
+        if save_zip and data_dir is not None:
+            zip_path = Path(data_dir) / f'_mmsdm/{year}/{month:02}'  # FIXME: hardcoded
+        dat = parse_zip(
+            source, requests_session=session, zip_path=zip_path, ts_to_start=ts_to_start
+        )
+        data = merge_dicts(data, dat)
+    return data

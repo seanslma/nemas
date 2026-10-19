@@ -12,13 +12,21 @@ import requests
 from contextlib import contextmanager
 from tempfile import SpooledTemporaryFile
 
-from nemas.utils import (
-    merge_df_dicts,
+
+from ..config import (
+    M5,
+    M30,
+    SPOOLEDTEMPORARYFILE_MAX_MEM_MiB,
+    get_table_config,
+)
+from ..utils import (
+    merge_dict_dfs,
+    merge_dicts,
     to_lowercase,
     to_uppercase,
 )
-from nemas.data.web import get_html
-from nemas.data.filter import apply_filters
+from .web import get_html
+from .filter import apply_filters
 
 
 __all__ = [
@@ -168,9 +176,6 @@ def get_source_bytes(
     return raw_bytes, filename
 
 
-MAX_MEM_MiB = 32 * 1024 * 1024  # 32 MB threshold
-
-
 @contextmanager
 def zip_source(
     source: str | Path | bytes,
@@ -193,7 +198,9 @@ def zip_source(
     # URL — Stream into binary spooled buffer
     if isinstance(source, str):
         requester = session if session is not None else requests
-        with SpooledTemporaryFile(max_size=MAX_MEM_MiB, mode='w+b') as f:
+        with SpooledTemporaryFile(
+            max_size=SPOOLEDTEMPORARYFILE_MAX_MEM_MiB, mode='w+b'
+        ) as f:
             with requester.get(source, stream=True) as resp:
                 resp.raise_for_status()
                 for chunk in resp.iter_content(chunk_size=1024 * 1024):
@@ -210,6 +217,32 @@ def zip_source(
     raise TypeError(f'Unsupported source type: {type(source)}')
 
 
+def df_ts_to_start(
+    df: pl.DataFrame,
+    table: str,
+    sample: int = 50,
+) -> pl.DataFrame:
+    """
+    Shift timestamp column to the start of its interval.
+
+    The interval is inferred from the data: if every sampled timestamp
+    (head and tail) lands on :00 or :30 it is M30, otherwise M5.
+    Does nothing if the table config has no timestamp column.
+    """
+    if df.is_empty():
+        return df
+
+    config = get_table_config(table)
+    ts_col = config.get('partition_column')
+    if ts_col is None or ts_col not in df.columns:
+        return df
+
+    ts = pl.concat([df[ts_col].head(sample), df[ts_col].tail(sample)])
+    interval = M30 if (ts.dt.minute() % 30 == 0).all() else M5
+    df = df.with_columns((pl.col(ts_col) - interval).alias(ts_col))
+    return df
+
+
 def read_zip_csv(
     zipfile: ZipFile,
     filename: str,
@@ -219,6 +252,7 @@ def read_zip_csv(
     conditions: dict[str, pl.Expr | list[tuple]] = None,
     drop_metadata_columns: bool = True,
     header_to_lowercase: bool = True,
+    ts_to_start: bool = False,
     lazy: bool = False,
 ) -> dict:
     raw = zipfile.read(filename)
@@ -239,15 +273,18 @@ def read_zip_csv(
             .select(
                 'rid',
                 pl.col('column_1').alias('flag'),
+                pl.col('column_2').alias('grp'),
                 pl.col('column_3').alias('tbl'),
             )
             .filter(pl.col('flag').is_in(['I', 'D']))
-            .group_by(['tbl'])
+            .group_by(['grp', 'tbl'])
             .agg(
                 pl.col('rid').first().alias('start'),
                 pl.col('rid').last().alias('end'),
             )
-            .filter(pl.lit(True) if tables is None else pl.col('tbl').is_in(tables))
+            .with_columns(pl.concat_str(['grp', 'tbl'], separator='_').alias('grp_tbl'))
+            .select(['grp_tbl', 'start', 'end'])
+            .filter(pl.lit(True) if tables is None else pl.col('grp_tbl').is_in(tables))
             .collect(engine='streaming')
         )
     else:
@@ -257,8 +294,8 @@ def read_zip_csv(
                 skip_rows=0,
                 has_header=False,
                 schema=None,
-                columns=[0, 2],
-                new_columns=['rid', 'flag', 'tbl'],
+                columns=[0, 1, 2],
+                new_columns=['rid', 'flag', 'grp', 'tbl'],
                 ignore_errors=True,
                 batch_size=8192 // 4,
                 # truncate_ragged_lines=True,
@@ -266,12 +303,14 @@ def read_zip_csv(
                 row_index_name='rid',
             )
             .filter(pl.col('flag').is_in(['I', 'D']))
-            .group_by(['tbl'])
+            .group_by(['grp', 'tbl'])
             .agg(
                 (pl.col('rid').first()).alias('start'),
                 (pl.col('rid').last()).alias('end'),
             )
-            .filter(pl.lit(True) if tables is None else pl.col('tbl').is_in(tables))
+            .with_columns(pl.concat_str(['grp', 'tbl'], separator='_').alias('grp_tbl'))
+            .select(['grp_tbl', 'start', 'end'])
+            .filter(pl.lit(True) if tables is None else pl.col('grp_tbl').is_in(tables))
         )
 
     # read tables
@@ -281,7 +320,7 @@ def read_zip_csv(
         cols = None if columns is None else columns.get(table_name, None)
         schema_overrides = None if schemas is None else schemas.get(table_name, None)
         if lazy:
-            df = pl.scan_csv(
+            lf = pl.scan_csv(
                 raw,
                 schema_overrides=schema_overrides,
                 skip_lines=skip_rows,
@@ -293,15 +332,15 @@ def read_zip_csv(
                 # low_memory=True,
             )
             if cols is None and drop_metadata_columns:
-                df = df.select(~cs.by_index(range(4)))  # drop metadata columns
+                lf = lf.select(~cs.by_index(range(4)))  # drop metadata columns
             else:
-                df = df.select(cols)
+                lf = lf.select(cols)
             if header_to_lowercase:
-                df = df.rename(str.lower)
+                lf = lf.rename(str.lower)
                 table_name = table_name.lower()
             if conditions is not None:
-                df = apply_filters(df, conditions.get(table_name, None))
-            df = df.collect(engine='streaming')
+                lf = apply_filters(lf, conditions.get(table_name, None))
+            df = lf.collect(engine='streaming')
         else:
             df = pl.read_csv(
                 raw,
@@ -323,6 +362,9 @@ def read_zip_csv(
                 table_name = table_name.lower()
             if conditions is not None:
                 df = apply_filters(df, conditions.get(table_name, None))
+        # shift timestamp to start of interval
+        if ts_to_start:
+            df = df_ts_to_start(df, table_name)
         dfs[table_name] = df
 
     return dfs
@@ -338,7 +380,9 @@ def parse_zip(
     conditions: dict[str, pl.Expr | list[tuple]] = None,
     zip_path: str | Path | None = None,
     validate_params: bool = True,
+    drop_metadata_columns: bool = True,
     header_to_lowercase: bool = True,
+    ts_to_start: bool = False,
     lazy: bool = False,
 ) -> dict[str, pl.DataFrame]:
     """
@@ -368,6 +412,8 @@ def parse_zip(
         `conditions` parameters.
     header_to_lowercase : bool
         If True, convert all column names to lowercase.
+    ts_to_start : bool
+        If True, convert timestamp columns to the start of their interval.
     lazy : bool
         If True, use lazy mode.
     """
@@ -376,7 +422,9 @@ def parse_zip(
 
     # Save to disk if requested
     if zip_path is not None and filename is not None:
-        save_path = Path(zip_path) / filename
+        zip_path = Path(zip_path)
+        zip_path.mkdir(parents=True, exist_ok=True)
+        save_path = zip_path / filename
         save_path.write_bytes(buffer.getvalue())
 
     # Standardize parameters
@@ -402,7 +450,9 @@ def parse_zip(
                     columns=columns,
                     schemas=schemas,
                     conditions=conditions,
+                    drop_metadata_columns=drop_metadata_columns,
                     header_to_lowercase=header_to_lowercase,
+                    ts_to_start=ts_to_start,
                     lazy=lazy,
                 )
                 data |= dfs
@@ -415,10 +465,13 @@ def parse_zip(
                     conditions=conditions,
                     zip_path=None,
                     validate_params=False,
+                    drop_metadata_columns=drop_metadata_columns,
                     header_to_lowercase=header_to_lowercase,
+                    ts_to_start=ts_to_start,
                     lazy=lazy,
                 )
-                data = merge_df_dicts(data, dat)
+                data = merge_dicts(data, dat)
+    data = merge_dict_dfs(data)
     return data
 
 
@@ -434,6 +487,7 @@ def read_zip(
     validate_params: bool = True,
     drop_metadata_columns: bool = True,
     header_to_lowercase: bool = True,
+    ts_to_start: bool = False,
     lazy: bool = False,
 ) -> dict[str, pl.DataFrame]:
     """
@@ -465,6 +519,8 @@ def read_zip(
         If True, drop the first 4 metadata columns from each table.
     header_to_lowercase : bool
         If True, convert all column names to lowercase.
+    ts_to_start : bool
+        If True, convert timestamp columns to the start of their interval.
     lazy : bool
         If True, use lazy mode.
     """
@@ -502,6 +558,7 @@ def read_zip(
                         conditions=conditions,
                         drop_metadata_columns=drop_metadata_columns,
                         header_to_lowercase=header_to_lowercase,
+                        ts_to_start=ts_to_start,
                         lazy=lazy,
                     )
                     data |= dfs
@@ -516,7 +573,9 @@ def read_zip(
                         validate_params=False,
                         drop_metadata_columns=drop_metadata_columns,
                         header_to_lowercase=header_to_lowercase,
+                        ts_to_start=ts_to_start,
                         lazy=lazy,
                     )
-                    data = merge_df_dicts(data, dat)
+                    data = merge_dicts(data, dat)
+        data = merge_dict_dfs(data)
     return data

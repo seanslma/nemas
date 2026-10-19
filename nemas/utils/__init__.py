@@ -1,8 +1,9 @@
 from .dts import (
     get_year_month_list,
 )
-from .pldf import (
-    merge_df_dicts,
+from .merge import (
+    merge_dict_dfs,
+    merge_dicts,
 )
 from .text import (
     to_lowercase,
@@ -14,7 +15,8 @@ from .cache import (
 
 __all__ = [
     'get_year_month_list',
-    'merge_df_dicts',
+    'merge_dict_dfs',
+    'merge_dicts',
     'to_lowercase',
     'to_uppercase',
     'ttl_cached',

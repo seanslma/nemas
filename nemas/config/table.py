@@ -4,6 +4,7 @@
 # ingestion-date column so you can track changes over time rather than just overwriting,
 # since these aren't truly static.
 
+
 __all__ = [
     'TABLE_CONFIG',
     'get_tables',
@@ -11,7 +12,6 @@ __all__ = [
     'to_polars_dtypes',
 ]
 
-URL_BASE = 'https://www.nemweb.com.au/'
 
 TABLE_CONFIG = {
     # --- dispatch (5-min) ---
@@ -19,18 +19,18 @@ TABLE_CONFIG = {
         'file_mask': 'DISPATCHPRICE',
         'primary_key': ['settlementdate', 'regionid', 'intervention'],
         'partition_column': 'settlementdate',
-        'partition_granularity': 'day',
+        'partition_granularity': 'month',
     },
     'dispatch_load': {
         'file_mask': 'DISPATCHLOAD',
         'partition_column': 'settlementdate',
-        'partition_granularity': 'day',
+        'partition_granularity': 'month',
     },
     'dispatch_unit_scada': {
         'file_mask': 'public_archive#dispatch_unit_scada#file01#*.zip',
         'primary_key': ['settlementdate', 'duid'],
         'partition_column': 'settlementdate',
-        'partition_granularity': 'day',
+        'partition_granularity': 'month',
     },
     'dispatch_regionsum': {
         'file_mask': 'public_archive#dispatchregionsum#file01#*.zip',
@@ -40,22 +40,22 @@ TABLE_CONFIG = {
     'dispatch_interconnection': {
         'file_mask': 'public_archive#dispatchinterconnectorres#file01#*.zip',
         'partition_column': 'settlementdate',
-        'partition_granularity': 'day',
+        'partition_granularity': 'month',
     },
     'dispatch_interconnectorres': {
         'file_mask': 'public_archive#dispatchinterconnectorres#file01#*.zip',
         'partition_column': 'settlementdate',
-        'partition_granularity': 'day',
+        'partition_granularity': 'month',
     },
     'dispatch_constraint': {
         'file_mask': 'public_archive#dispatchconstraint#file01#*.zip',
         'partition_column': 'settlementdate',
-        'partition_granularity': 'day',
+        'partition_granularity': 'month',
     },
     'dispatch_local_price': {
         'file_mask': 'public_archive#dispatch_local_price#file01#*.zip',
         'partition_column': 'settlementdate',
-        'partition_granularity': 'day',
+        'partition_granularity': 'month',
     },
     'dispatch_casesolution': {
         'file_mask': 'public_archive#dispatchcasesolution#file01#*.zip',
@@ -70,7 +70,7 @@ TABLE_CONFIG = {
     'dispatch_fcas_req': {
         'file_mask': 'public_archive#dispatch_fcas_req#file01#*.zip',
         'partition_column': 'settlementdate',
-        'partition_granularity': 'day',
+        'partition_granularity': 'month',
     },
     # --- trading (30-min settlement) ---
     'tradingprice': {
@@ -276,6 +276,13 @@ _DUCKDB_TYPE_MAP = {
     'DOUBLE': 'DOUBLE',
     'BOOLEAN': 'BOOLEAN',
 }
+
+
+def table_exists(table_name: str) -> bool:
+    """
+    Return True if a table name exists in TABLE_CONFIG.
+    """
+    return table_name in TABLE_CONFIG
 
 
 def get_tables() -> set[str]:

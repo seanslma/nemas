@@ -11,7 +11,7 @@ authors = [
 ]
 readme = "README.md"
 requires-python = ">=3.12"
-license = {text = "MIT"}
+license = {text = "Apache 2.0"}
 
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
@@ -45,6 +45,8 @@ quote-style = "single"
 [tool.ruff.lint]
 ignore = [
     "I001",     # xx
+    "DTZ001",   # timezone info
+    "DTZ005",   # timezone info
     "DTZ007",   # xx
     "DTZ011",
     "RUF013",

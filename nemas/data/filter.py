@@ -82,9 +82,9 @@ def build_filter_expr(
 
 
 def apply_filters(
-    df: pl.DataFrame,
+    df: pl.DataFrame | pl.LazyFrame,
     conditions: pl.Expr | list[tuple] = None,
-) -> pl.DataFrame:
+) -> pl.DataFrame | pl.LazyFrame:
     if conditions is None:
         return df
     else:

@@ -10,24 +10,24 @@ def get_latest_pd7day_rrp():
     print(zip_file_url)
     data = parse_zip(
         zip_file_url,
-        tables=['pricesolution'],
+        tables=['pd7day_pricesolution'],
         columns=['interval_datetime', 'regionid', 'RRP'],
         schemas={
-            'pricesolution': {
+            'pd7day_pricesolution': {
                 'interval_datetime': pl.Datetime,
                 'REGIONID': pl.Utf8,
                 'rrp': pl.Float64,
             }
         },
         conditions={
-            'PRICESOLUTION': (
+            'pd7day_pricesolution': (
                 (pl.col('regionid') == 'NSW1')
                 & (pl.col('interval_datetime').dt.date() == date.today())
                 & (pl.col('rrp') > 60)
             )
         },
     )
-    df = data['pricesolution']
+    df = data['pd7day_pricesolution']
 
     return df
 

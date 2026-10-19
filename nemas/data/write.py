@@ -4,127 +4,103 @@ Partitioned Parquet writer with append/upsert support and file-size control.
 Layout produced on disk (Hive-style partitioning):
     base_path/year=2026/month=8/<group>-<table>-<uuid>.parquet
 
-Requirements:
-    pip install pyarrow polars
-
 Works with local filesystem paths, S3 (s3://...), GCS (gs://...), or Azure,
 as long as you pass the matching pyarrow filesystem via `filesystem=`.
 """
 
 from __future__ import annotations
 
+import io
 import uuid
-from typing import NamedTuple
+from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
-
-# --------------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------------
-
-
-class PartCol(NamedTuple):
-    name: str
-    value: int | str
-
-
-class PartInfo(NamedTuple):
-    cols: tuple[PartCol, ...]
-
-    def value_for(self, name: str) -> int | str:
-        for col in self.cols:
-            if col.name == name:
-                return col.value
-        raise KeyError(name)
+from ..config.table import get_table_config
+from .partition import (
+    PartInfo,
+    partition_filter,
+    partition_mask,
+    partition_path,
+    partition_info_from_path,
+    partition_info_from_row,
+    partition_cols_expr,
+    partition_cols_adding,
+)
 
 
-def _partition_filter(
-    part_info: PartInfo,
-) -> pc.Expression:
-    filter = None
-    for col in part_info.cols:
-        cur_filter = pc.field(col.name) == col.value
-        filter = cur_filter if filter is None else filter & cur_filter
-    return filter
+def write_parquet(
+    df: pl.DataFrame,
+    table_name: str,
+    data_dir: Path,
+) -> None:
+    """
+    Cast a table's DataFrame (as produced by read_nem_zip) to its canonical
+    schema and write partitioned Parquet. Each partition directory is
+    overwritten wholesale (delete-and-rewrite) so re-running a day/month is
+    idempotent and safely handles NEMWEB revisions/republished files.
+    """
+    if df.is_empty():
+        return
+
+    config = get_table_config(table_name)
+    partition_col = config['partition_column']
+    granularity = config['partition_granularity']
+
+    # Static/reference table: single file, overwrite in place
+    if partition_col is None:
+        out_dir = data_dir / table_name.lower()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f'{table_name.lower()}.parquet'  # FIXME: use real name
+        df.write_parquet(out_path)
+        return
+
+    # Partitioned table: group rows by their partition key, write per-partition
+    group_cols = partition_cols_expr(partition_col, granularity)
+    for key, group in df.group_by(group_cols):
+        sample_ts = group.item(0, partition_col)
+        out_dir = partition_path(data_dir, table_name, granularity, sample_ts)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Delete-and-rewrite this partition to absorb NEMWEB revisions cleanly.
+        # TODO: Consider writing multiple parquet files
+        tmp = out_dir / 'part-0.tmp.parquet'
+        group.write_parquet(tmp, compression='zstd')
+        tmp.replace(out_dir / 'part-0.parquet')
 
 
-def _partition_mask(
-    table: pa.Table, part_info: PartInfo,
-) -> pc.Expression:
-    mask = None
-    for col in part_info.cols:
-        cur_mask = pc.equal(table[col.name], col.value)
-        mask = cur_mask if mask is None else pc.and_(mask, cur_mask)
-    return mask
-
-
-def _partition_from_row(
-    row: tuple[object, ...],
-    partition_schema: tuple[tuple[str, pa.DataType], ...],
-) -> PartInfo:
-    return PartInfo(
-        cols=tuple(
-            PartCol(name=name, value=value)
-            for (name, _), value in zip(partition_schema, row)
-        )
-    )
-
-
-def _partition_expr(name: str, date_col: str) -> pl.Expr | None:
-    if name == 'year':
-        return pl.col(date_col).dt.year().cast(pl.Int32).alias('year')
-    if name == 'month':
-        return pl.col(date_col).dt.month().cast(pl.Int32).alias('month')
-    if name == 'day':
-        return pl.col(date_col).dt.day().cast(pl.Int32).alias('day')
-    return None
-
-
-def _read_partition(
+def read_partition(
     dataset: ds.Dataset,
     part_info: PartInfo,
 ) -> pa.Table | None:
-    filter = _partition_filter(part_info)
+    if dataset is None or len(dataset.files) == 0:
+        return None
+    filter = partition_filter(part_info)
     table = dataset.to_table(filter=filter)
-    return table if table.num_rows > 0 else None
-
-
-def add_partition_cols(
-    df: pl.DataFrame,
-    date_col: str,
-    partition_schema: list[tuple[str, pa.DataType]] | None = None,
-) -> pl.DataFrame:
-    """
-    Derive supported date-based partition columns and validate the remaining
-    partition columns already exist on the DataFrame.
-    """
-    if partition_schema is None:
-        return df
-
-    exprs = []
-    missing_cols = []
-    for name, _ in partition_schema:
-        if name in df.columns:
-            continue
-        expr = _partition_expr(name, date_col)
-        if expr is not None:
-            exprs.append(expr)
-        else:
-            missing_cols.append(name)
-    if missing_cols:
-        raise KeyError(
-            'Unsupported partition columns: ' + ', '.join(missing_cols)
-        )
-
-    if not exprs:
-        return df
+    if table.num_rows == 0:
+        return None
     else:
-        return df.with_columns(exprs)
+        return table
+
+
+def calibrate_compression_factor(sample_table: pa.Table) -> float:
+    """
+    Write a representative sample of your real data to a throwaway Parquet
+    file and measure actual in-memory-size / on-disk-size. Use the result as
+    `compression_factor` in estimate_max_rows_per_file (and pass it through
+    append_partitioned/upsert_partitioned/compact_partitions) for accurate
+    file-size targeting on your specific data.
+    """
+    buf = io.BytesIO()
+    pq.write_table(sample_table, buf)
+    on_disk_bytes = buf.tell()
+    if on_disk_bytes == 0:
+        return 3.0  # fall back to default
+    else:
+        return sample_table.nbytes / on_disk_bytes
 
 
 def estimate_max_rows_per_file(
@@ -148,47 +124,29 @@ def estimate_max_rows_per_file(
     if table.num_rows == 0:
         return 1  # nothing to write, value doesn't matter
 
-    avg_row_bytes = table.nbytes / table.num_rows
+    average_row_bytes = table.nbytes / table.num_rows
     target_file_bytes = target_filesize_mb * 1024 * 1024 * compression_factor
-    max_rows = max(1, int(target_file_bytes / avg_row_bytes))
+    max_rows = max(1, int(target_file_bytes / average_row_bytes))
 
     return max_rows
 
 
-def calibrate_compression_factor(sample_table: pa.Table) -> float:
-    """
-    Write a representative sample of your real data to a throwaway Parquet
-    file and measure actual in-memory-size / on-disk-size. Use the result as
-    `compression_factor` in estimate_max_rows_per_file (and pass it through
-    append_partitioned/upsert_partitioned/compact_partitions) for accurate
-    file-size targeting on your specific data.
-    """
-    import io
-
-    buf = io.BytesIO()
-    pq.write_table(sample_table, buf)
-    on_disk_bytes = buf.tell()
-    if on_disk_bytes == 0:
-        return 3.0  # fall back to default
-    return sample_table.nbytes / on_disk_bytes
-
-
-# --------------------------------------------------------------------------
-# Append (no updates, just add new rows to partitions)
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Append (no updates, just add new rows to partitions), together with compact
+# ---------------------------------------------------------------------------
 
 
 def append_partitioned(
     df: pl.DataFrame,
     base_path: str,
-    date_col: str,
-    partition_schema: list[tuple[str, pa.DataType]] | None = None,
+    partition_col: str,
+    partition_schema: tuple[tuple[str, pa.DataType]] | None = None,
     target_file_size_mb: int = 128,
     target_rows_per_group: int = 100_000,
     compression_factor: float = 3.0,
     sort_by: list[str] | None = None,
     compression: str = 'zstd',
-    filesystem = None,
+    filesystem=None,
 ) -> None:
     """
     Append rows to a partitioned Parquet dataset.
@@ -204,22 +162,24 @@ def append_partitioned(
     filter on most (e.g. a timestamp) makes those stats tight and allows
     most row groups to be skipped on selective queries.
     """
-    df = add_partition_cols(df, date_col, partition_schema)
+    # Add partition columns
+    df = partition_cols_adding(df, partition_col, partition_schema)
     table = df.to_arrow()
 
+    # Sort rows by orderby cols
     if sort_by:
         table = table.sort_by([(col, 'ascending') for col in sort_by])
 
+    # Estimate how many rows to write per file and per row group
     max_rows_per_file = estimate_max_rows_per_file(
         table, target_file_size_mb, compression_factor
     )
-    max_rows_per_group = min(
-        max_rows_per_file, target_rows_per_group
-    )
+    max_rows_per_group = min(max_rows_per_file, target_rows_per_group)
     file_options = ds.ParquetFileFormat().make_write_options(
         compression=compression, write_statistics=True
     )
 
+    # Write the dataset, partitioned by the specified schema
     ds.write_dataset(
         data=table,
         base_dir=base_path,
@@ -240,16 +200,43 @@ def append_partitioned(
 # --------------------------------------------------------------------------
 
 
+def merge_upsert(
+    existing: pa.Table,
+    new_slice: pa.Table,
+    key_cols: list[str],
+    sort_by: list[str] = None,
+) -> pa.Table:
+    if existing is None or existing.num_rows == 0:
+        result = new_slice
+    else:
+        # Concat with new rows last, then drop duplicate keys keeping the last.
+        # maintain_order=True is required so that 'last' reliably means the
+        # incoming row rather than an arbitrary survivor.
+        result = (
+            pl.concat(
+                [
+                    pl.from_arrow(existing),
+                    pl.from_arrow(new_slice),
+                ]
+            )
+            .unique(subset=key_cols, keep='last', maintain_order=True)
+            .to_arrow()
+        )
+    if sort_by:
+        result = result.sort_by([(col, 'ascending') for col in sort_by])
+    return result
+
+
 def upsert_partitioned(
     df: pl.DataFrame,
     base_path: str,
     key_cols: list[str],
-    date_col: str = 'event_date',
-    partition_schema: tuple[tuple[str, pa.DataType], ...] | None = None,
+    partition_col: str = None,
+    partition_schema: tuple[tuple[str, pa.DataType], ...] = None,
     target_file_size_mb: int = 128,
     target_rows_per_group: int = 100_000,
     compression_factor: float = 3.0,
-    sort_by: list[str] | None = None,
+    sort_by: list[str] = None,
     compression: str = 'zstd',
     filesystem=None,
 ) -> None:
@@ -267,21 +254,20 @@ def upsert_partitioned(
     they handle concurrent upserts safely via transaction logs; this
     read-merge-rewrite approach does not.
     """
-    df = add_partition_cols(df, date_col, partition_schema)
+    df = partition_cols_adding(df, partition_col, partition_schema)
     incoming = df.to_arrow()
 
     part_cols = (
-        [] if partition_schema is None
-        else [name for name, _ in partition_schema]
+        [] if partition_schema is None else [name for name, _ in partition_schema]
     )
     touched_partitions = [
-        _partition_from_row(row, partition_schema)
+        partition_info_from_row(row, partition_schema)
         for row in df.select(part_cols).unique().iter_rows()
     ]
 
-    # Open the dataset once so _read_partition doesn't re-scan metadata N times
+    # Open the dataset once so read_partition doesn't re-scan metadata N times
     try:
-        existing_dataset: ds.Dataset | None = ds.dataset(
+        existing_dataset = ds.dataset(
             base_path, format='parquet', filesystem=filesystem
         )
         if len(existing_dataset.files) == 0:
@@ -294,22 +280,14 @@ def upsert_partitioned(
     )
 
     for partition in touched_partitions:
-        existing = (
-            _read_partition(existing_dataset, partition)
-            if existing_dataset is not None
-            else None
-        )
-        new_slice = incoming.filter(
-            _partition_mask(incoming, partition)
-        )
-        merged = _merge_upsert(existing, new_slice, key_cols, sort_by)
+        existing = read_partition(existing_dataset, partition)
+        new_slice = incoming.filter(partition_mask(incoming, partition))
+        merged = merge_upsert(existing, new_slice, key_cols, sort_by)
 
         max_rows_per_file = estimate_max_rows_per_file(
             merged, target_file_size_mb, compression_factor
         )
-        max_rows_per_group = min(
-            max_rows_per_file, target_rows_per_group
-        )
+        max_rows_per_group = min(max_rows_per_file, target_rows_per_group)
 
         # Rewrite this partition from scratch: delete_matching clears out
         # existing files for this partition dir before writing the merged set.
@@ -325,33 +303,6 @@ def upsert_partitioned(
             file_options=file_options,
             filesystem=filesystem,
         )
-
-
-def _merge_upsert(
-    existing: pa.Table | None,
-    new_slice: pa.Table,
-    key_cols: list[str],
-    sort_by: list[str] | None = None,
-) -> pa.Table:
-    if existing is None or existing.num_rows == 0:
-        result = new_slice
-    else:
-        existing_df = pl.from_arrow(existing)
-        new_df = pl.from_arrow(new_slice)
-
-        # Concat with new rows last, then drop duplicate keys keeping the LAST
-        # occurrence (i.e. the new/incoming version wins).
-        # maintain_order=True is required so that 'last' reliably means the
-        # incoming row rather than an arbitrary survivor.
-        combined = pl.concat([existing_df, new_df])
-        combined = combined.unique(
-            subset=key_cols, keep='last', maintain_order=True
-        )
-        result = combined.to_arrow()
-
-    if sort_by:
-        result = result.sort_by([(col, 'ascending') for col in sort_by])
-    return result
 
 
 # --------------------------------------------------------------------------
@@ -392,15 +343,16 @@ def compact_partitions(
     except FileNotFoundError:
         return  # nothing written yet
 
-    fs = filesystem or dataset.filesystem
+    # Group files by their partition values
     files_by_partition: dict[PartInfo, list[str]] = {}
-
     for file_path in dataset.files:
-        part_info = _parse_partition_cols(file_path, partition_schema)
+        part_info = partition_info_from_path(file_path, partition_schema)
         files_by_partition.setdefault(part_info, []).append(file_path)
 
+    # Write new compacted files
+    fs = filesystem or dataset.filesystem
     for part_info, file_paths in files_by_partition.items():
-        table = dataset.to_table(filter=_partition_filter(part_info))
+        table = dataset.to_table(filter=partition_filter(part_info))
         if sort_by:
             table = table.sort_by([(col, 'ascending') for col in sort_by])
 
@@ -426,41 +378,9 @@ def compact_partitions(
             filesystem=filesystem,
         )
 
-        # Now that the compacted replacement files exist,
-        # remove the old fragmented ones.
+        # Remove old fragmented files
         for old_path in file_paths:
             fs.delete_file(old_path)
-
-
-def _parse_partition_cols(
-    file_path: str,
-    partition_schema: tuple[tuple[str, pa.DataType], ...] | None = None,
-) -> PartInfo:
-    """
-    Extract hive-partitioned values from a file path using the provided schema.
-    """
-    schema = dict(partition_schema)
-    part_cols: list[PartCol] = []
-    for part in file_path.split('/'):
-        items = part.split('=')
-        if len(items) != 2 or items[0] not in schema:
-            continue
-        col = items[0]
-        typ = schema[col]
-        raw_val = items[1]
-        if pa.types.is_integer(typ):
-            val = int(raw_val)
-        elif pa.types.is_string(typ):
-            val = raw_val
-        else:
-            raise TypeError(f'Unsupported partition type for parsing: {typ}')
-        part_cols.append(
-            PartCol(
-                name=col,
-                value=val,
-            )
-        )
-    return PartInfo(cols=tuple(part_cols))
 
 
 # --------------------------------------------------------------------------
@@ -481,7 +401,7 @@ if __name__ == '__main__':
     append_partitioned(
         df=df1,
         base_path=base_path,
-        date_col='event_date',
+        partition_col='event_date',
         target_file_size_mb=128,
     )
 
@@ -497,7 +417,7 @@ if __name__ == '__main__':
         df=df2,
         base_path=base_path,
         key_cols=['id'],
-        date_col='event_date',
+        partition_col='event_date',
     )
 
     # Periodically (e.g. a nightly cron job / Airflow task), compact each
