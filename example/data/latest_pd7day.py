@@ -1,6 +1,6 @@
 import polars as pl
 from datetime import date
-from nemas.data import get_url, parse_zip
+from nemas.data import get_url, read_zip
 
 
 def get_latest_pd7day_rrp():
@@ -8,8 +8,9 @@ def get_latest_pd7day_rrp():
     latest = get_url(url, latest_n=1, url_only=True)
     zip_file_url = latest.item(0, 'url')
     print(zip_file_url)
-    data = parse_zip(
+    data = read_zip(
         zip_file_url,
+        spooling=False,
         tables=['pd7day_pricesolution'],
         columns=['interval_datetime', 'regionid', 'RRP'],
         schemas={

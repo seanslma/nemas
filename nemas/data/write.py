@@ -10,7 +10,6 @@ as long as you pass the matching pyarrow filesystem via `filesystem=`.
 
 from __future__ import annotations
 
-import io
 import uuid
 from pathlib import Path
 
@@ -19,7 +18,7 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
-from ..config.table import get_table_config
+from ..config import get_table_config
 from .partition import (
     PartInfo,
     partition_filter,
@@ -28,8 +27,14 @@ from .partition import (
     partition_info_from_path,
     partition_info_from_row,
     partition_cols_expr,
-    partition_cols_adding,
+    add_partition_cols,
 )
+
+__all__ = [
+    'append_partitioned',
+    'compact_partitions',
+    'upsert_partitioned',
+]
 
 
 def write_parquet(
@@ -47,18 +52,18 @@ def write_parquet(
         return
 
     config = get_table_config(table_name)
-    partition_col = config['partition_column']
-    granularity = config['partition_granularity']
+    partition_col = config.partition_column
 
     # Static/reference table: single file, overwrite in place
     if partition_col is None:
         out_dir = data_dir / table_name.lower()
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / f'{table_name.lower()}.parquet'  # FIXME: use real name
-        df.write_parquet(out_path)
+        df.write_parquet(out_path, compression='zstd')
         return
 
     # Partitioned table: group rows by their partition key, write per-partition
+    granularity = config.partition_granularity
     group_cols = partition_cols_expr(partition_col, granularity)
     for key, group in df.group_by(group_cols):
         sample_ts = group.item(0, partition_col)
@@ -72,41 +77,40 @@ def write_parquet(
         tmp.replace(out_dir / 'part-0.parquet')
 
 
-def read_partition(
-    dataset: ds.Dataset,
-    part_info: PartInfo,
-) -> pa.Table | None:
-    if dataset is None or len(dataset.files) == 0:
-        return None
-    filter = partition_filter(part_info)
-    table = dataset.to_table(filter=filter)
-    if table.num_rows == 0:
-        return None
-    else:
-        return table
-
-
-def calibrate_compression_factor(sample_table: pa.Table) -> float:
+def calibrate_compression_factor(
+    sample_table: pa.Table,
+    rows_per_group: int,
+    compression: str,
+    write_statistics: bool,
+    default_factor: float = 3.0,
+) -> float:
     """
-    Write a representative sample of your real data to a throwaway Parquet
-    file and measure actual in-memory-size / on-disk-size. Use the result as
-    `compression_factor` in estimate_max_rows_per_file (and pass it through
-    append_partitioned/upsert_partitioned/compact_partitions) for accurate
-    file-size targeting on your specific data.
+    Write a representative sample of real data to a throwaway Parquet file
+    and measure actual in-memory-size / on-disk-size. Use the result as
+    `compression_factor` in estimate_max_rows_per_file.
     """
-    buf = io.BytesIO()
-    pq.write_table(sample_table, buf)
-    on_disk_bytes = buf.tell()
+    sink = pa.MockOutputStream()
+    pq.write_table(
+        table=sample_table,
+        where=sink,
+        row_group_size=rows_per_group,
+        compression=compression,
+        write_statistics=write_statistics,
+    )
+    on_disk_bytes = sink.size()
+
     if on_disk_bytes == 0:
-        return 3.0  # fall back to default
+        return default_factor  # fall back to default
     else:
         return sample_table.nbytes / on_disk_bytes
 
 
 def estimate_max_rows_per_file(
     table: pa.Table,
-    target_filesize_mb: int,
-    compression_factor: float = 3.0,
+    target_file_size_mb: int,
+    target_rows_per_group: int = 131072,
+    compression_factor: float = None,
+    compression: str = 'zstd',
 ) -> int:
     """
     PyArrow's write_dataset controls file size via row counts, not bytes.
@@ -121,14 +125,24 @@ def estimate_max_rows_per_file(
     `calibrate_compression_factor` once against a real sample of your data
     and pass the result in here for accurate file sizing.
     """
-    if table.num_rows == 0:
-        return 1  # nothing to write, value doesn't matter
+    table_size_mb = table.nbytes / (1024**2)
+    if table_size_mb <= target_file_size_mb * 3:
+        max_rows_per_file = 0  # no limit, one file per partition
+    else:
+        if compression_factor is None:
+            n_rows = int(table.num_rows * (target_file_size_mb / table_size_mb))
+            sample = table.slice(0, min(n_rows, target_rows_per_group))  # zero-copy
+            compression_factor = calibrate_compression_factor(
+                sample_table=sample,
+                rows_per_group=target_rows_per_group,
+                compression=compression,
+                write_statistics=True,
+            )
+        average_row_mb = table_size_mb / table.num_rows
+        target_file_mb = target_file_size_mb * compression_factor
+        max_rows_per_file = max(1, int(target_file_mb / average_row_mb))
 
-    average_row_bytes = table.nbytes / table.num_rows
-    target_file_bytes = target_filesize_mb * 1024 * 1024 * compression_factor
-    max_rows = max(1, int(target_file_bytes / average_row_bytes))
-
-    return max_rows
+    return max_rows_per_file
 
 
 # ---------------------------------------------------------------------------
@@ -141,10 +155,10 @@ def append_partitioned(
     base_path: str,
     partition_col: str,
     partition_schema: tuple[tuple[str, pa.DataType]] | None = None,
-    target_file_size_mb: int = 128,
-    target_rows_per_group: int = 100_000,
-    compression_factor: float = 3.0,
     sort_by: list[str] | None = None,
+    target_file_size_mb: int = 128,
+    target_rows_per_group: int = 131072,
+    compression_factor: float | None = None,
     compression: str = 'zstd',
     filesystem=None,
 ) -> None:
@@ -163,16 +177,20 @@ def append_partitioned(
     most row groups to be skipped on selective queries.
     """
     # Add partition columns
-    df = partition_cols_adding(df, partition_col, partition_schema)
-    table = df.to_arrow()
+    df = add_partition_cols(df, partition_col, partition_schema)
 
     # Sort rows by orderby cols
+    table = df.to_arrow()
     if sort_by:
         table = table.sort_by([(col, 'ascending') for col in sort_by])
 
     # Estimate how many rows to write per file and per row group
     max_rows_per_file = estimate_max_rows_per_file(
-        table, target_file_size_mb, compression_factor
+        table,
+        target_file_size_mb,
+        target_rows_per_group,
+        compression_factor,
+        compression,
     )
     max_rows_per_group = min(max_rows_per_file, target_rows_per_group)
     file_options = ds.ParquetFileFormat().make_write_options(
@@ -184,7 +202,7 @@ def append_partitioned(
         data=table,
         base_dir=base_path,
         format='parquet',
-        partitioning=ds.partitioning(partition_schema, flavor='hive'),
+        partitioning=ds.partitioning(pa.schema(partition_schema), flavor='hive'),
         # Unique filenames per write -> existing files are left untouched
         basename_template=f'part-{uuid.uuid4().hex}-{{i}}.parquet',
         max_rows_per_file=max_rows_per_file,
@@ -200,43 +218,135 @@ def append_partitioned(
 # --------------------------------------------------------------------------
 
 
+def read_partition(
+    dataset: ds.Dataset,
+    part_info: PartInfo,
+    columns: str = None,
+) -> pa.Table | None:
+    if dataset is None or len(dataset.files) == 0:
+        return None
+    table = dataset.to_table(
+        filter=partition_filter(part_info),
+        columns=columns,
+    )
+    return table if table.num_rows > 0 else None
+
+
+def select_winning_rows(
+    old_narrow: pa.Table | None,
+    new_slice: pa.Table,
+    key_cols: tuple[str],
+    version_col: str = None,
+) -> pa.Table:
+    """
+    Return only the incoming rows that should replace or extend existing data.
+
+    A new row wins if its key is not in existing, or its version is strictly
+    greater than the existing version. Equal versions keep the old row.
+    """
+    if old_narrow is None or old_narrow.num_rows == 0:
+        return new_slice
+
+    use_ver = bool(version_col) and version_col in new_slice.column_names
+    new_cols = list(key_cols) + ([version_col] if use_ver else [])
+    new_rowid = pl.from_arrow(new_slice.select(new_cols)).with_row_index('_rid')
+
+    old = pl.from_arrow(old_narrow.select(new_cols)).with_columns(
+        pl.lit(True).alias('_found')
+    )
+    if use_ver:
+        old = old.rename({version_col: '_old_ver'})
+        # existing duplicates: compare against the best old version per key
+        old = old.group_by(key_cols).agg(
+            pl.col('_old_ver').max(), pl.col('_found').first()
+        )
+    else:
+        old = old.unique(subset=key_cols)
+
+    joined = new_rowid.join(old, on=key_cols, how='left', maintain_order='left')
+
+    win = pl.col('_found').is_null()  # key not in existing
+    if use_ver:
+        win = win | (
+            pl.col(version_col).is_not_null()
+            & (
+                pl.col('_old_ver').is_null()
+                | (pl.col(version_col) > pl.col('_old_ver'))
+            )
+        )
+    rids = joined.filter(win).get_column('_rid').to_arrow()
+    return new_slice.take(rids)
+
+
 def merge_upsert(
     existing: pa.Table,
     new_slice: pa.Table,
     key_cols: list[str],
+    version_col: str = None,
     sort_by: list[str] = None,
 ) -> pa.Table:
+    """
+    Merge, remove duplicates and sort, using a narrow row-id frame.
+
+    Only key/version/sort columns go through polars sort+unique. The wide
+    table is touched once, by a final take() of the surviving rows.
+    """
     if existing is None or existing.num_rows == 0:
-        result = new_slice
+        combined = new_slice
     else:
-        # Concat with new rows last, then drop duplicate keys keeping the last.
-        # maintain_order=True is required so that 'last' reliably means the
-        # incoming row rather than an arbitrary survivor.
-        result = (
-            pl.concat(
-                [
-                    pl.from_arrow(existing),
-                    pl.from_arrow(new_slice),
-                ]
-            )
-            .unique(subset=key_cols, keep='last', maintain_order=True)
-            .to_arrow()
+        # Zero-copy concat of chunks (old rows first, new rows last).
+        # 'permissive' fills missing columns with nulls if the schema changed.
+        combined = pa.concat_tables([existing, new_slice], promote_options='permissive')
+
+    # Narrow frame: only the columns needed to decide winners and final order
+    narrow_cols = list(
+        dict.fromkeys(
+            [
+                *key_cols,
+                *(
+                    [version_col]
+                    if version_col is not None and version_col in combined.column_names
+                    else []
+                ),
+                *(sort_by or []),
+            ]
         )
+    )
+    narrow = pl.from_arrow(combined.select(narrow_cols)).with_row_index('_rid')
+    # _rid = position in `combined`; old rows < new rows, so it also encodes concat order
+
+    # Version sort. Nulls first so they lose; _rid as tiebreaker keeps
+    # concat order, so on equal versions the new row wins.
+    if version_col and version_col in narrow.columns:
+        narrow = narrow.sort([version_col, '_rid'], nulls_last=False)
+
+    # Keep the last row per key = highest version, newest on ties
+    narrow = narrow.unique(subset=key_cols, keep='last', maintain_order=True)
+
+    # Final physical order, also on the narrow frame
     if sort_by:
-        result = result.sort_by([(col, 'ascending') for col in sort_by])
+        narrow = narrow.sort(sort_by, maintain_order=True)
+    else:
+        narrow = narrow.sort('_rid')
+
+    # Single gather of the wide data, only surviving rows
+    idx = narrow.get_column('_rid').to_arrow()
+    del narrow
+    result = combined.take(idx)  # TODO: optimize memory, use polars??
     return result
 
 
 def upsert_partitioned(
     df: pl.DataFrame,
     base_path: str,
-    key_cols: list[str],
+    key_cols: tuple[str],
+    version_col: str = None,
     partition_col: str = None,
     partition_schema: tuple[tuple[str, pa.DataType], ...] = None,
-    target_file_size_mb: int = 128,
-    target_rows_per_group: int = 100_000,
-    compression_factor: float = 3.0,
     sort_by: list[str] = None,
+    target_file_size_mb: int = 128,
+    target_rows_per_group: int = 131072,
+    compression_factor: float = None,
     compression: str = 'zstd',
     filesystem=None,
 ) -> None:
@@ -254,8 +364,7 @@ def upsert_partitioned(
     they handle concurrent upserts safely via transaction logs; this
     read-merge-rewrite approach does not.
     """
-    df = partition_cols_adding(df, partition_col, partition_schema)
-    incoming = df.to_arrow()
+    df = add_partition_cols(df, partition_col, partition_schema)
 
     part_cols = (
         [] if partition_schema is None else [name for name, _ in partition_schema]
@@ -266,9 +375,14 @@ def upsert_partitioned(
     ]
 
     # Open the dataset once so read_partition doesn't re-scan metadata N times
+    schema = pa.schema(partition_schema)
+    partitioning = ds.partitioning(schema, flavor='hive')
     try:
         existing_dataset = ds.dataset(
-            base_path, format='parquet', filesystem=filesystem
+            source=base_path,
+            format='parquet',
+            partitioning=partitioning,
+            filesystem=filesystem,
         )
         if len(existing_dataset.files) == 0:
             existing_dataset = None
@@ -276,18 +390,58 @@ def upsert_partitioned(
         existing_dataset = None
 
     file_options = ds.ParquetFileFormat().make_write_options(
-        compression=compression, write_statistics=True
+        compression=compression,
+        write_statistics=True,
     )
 
+    # Merge incomming into each partition, then rewrite that partition from scratch
+    narrow_cols = list(
+        dict.fromkeys([*key_cols, *([version_col] if version_col is not None else [])])
+    )
+    incoming = df.to_arrow()
+    del df
     for partition in touched_partitions:
-        existing = read_partition(existing_dataset, partition)
-        new_slice = incoming.filter(partition_mask(incoming, partition))
-        merged = merge_upsert(existing, new_slice, key_cols, sort_by)
+        if len(touched_partitions) == 1:
+            new_slice = incoming
+        else:
+            new_slice = incoming.filter(partition_mask(incoming, partition))
+
+        # cheap check: only keys + version are read from existing
+        old_narrow = read_partition(existing_dataset, partition, columns=narrow_cols)
+        if old_narrow is None or old_narrow.num_rows == 0:
+            # no existing rows for this partition, just write the new slice
+            existing = old_narrow
+            changed = new_slice
+        else:
+            if version_col:
+                changed = select_winning_rows(
+                    old_narrow, new_slice, key_cols, version_col
+                )
+                del old_narrow, new_slice
+                if changed.num_rows == 0:
+                    continue
+            else:
+                # no version: incoming always overrides existing for the same key
+                changed = new_slice
+                del new_slice
+
+            # wide read only when needed
+            existing = read_partition(existing_dataset, partition)
+        merged = merge_upsert(existing, changed, key_cols, version_col, sort_by)
+        del existing, changed
 
         max_rows_per_file = estimate_max_rows_per_file(
-            merged, target_file_size_mb, compression_factor
+            merged,
+            target_file_size_mb,
+            target_rows_per_group,
+            compression_factor,
+            compression,
         )
-        max_rows_per_group = min(max_rows_per_file, target_rows_per_group)
+        max_rows_per_group = (
+            target_rows_per_group
+            if max_rows_per_file == 0
+            else min(max_rows_per_file, target_rows_per_group)
+        )
 
         # Rewrite this partition from scratch: delete_matching clears out
         # existing files for this partition dir before writing the merged set.
@@ -295,14 +449,16 @@ def upsert_partitioned(
             data=merged,
             base_dir=base_path,
             format='parquet',
-            partitioning=ds.partitioning(partition_schema, flavor='hive'),
+            partitioning=partitioning,
             basename_template=f'part-{uuid.uuid4().hex}-{{i}}.parquet',
             max_rows_per_file=max_rows_per_file,
             max_rows_per_group=max_rows_per_group,
+            min_rows_per_group=max_rows_per_group,  # avoid default batch size 32768
             existing_data_behavior='delete_matching',
             file_options=file_options,
             filesystem=filesystem,
         )
+        del merged
 
 
 # --------------------------------------------------------------------------
@@ -349,7 +505,15 @@ def compact_partitions(
         part_info = partition_info_from_path(file_path, partition_schema)
         files_by_partition.setdefault(part_info, []).append(file_path)
 
+    # full parameter list is here:
+    # https://arrow.apache.org/docs/python/generated/pyarrow.parquet.write_table.html
+    file_options = ds.ParquetFileFormat().make_write_options(
+        compression=compression,
+        write_statistics=True,
+    )
+
     # Write new compacted files
+    schema = pa.schema(partition_schema)
     fs = filesystem or dataset.filesystem
     for part_info, file_paths in files_by_partition.items():
         table = dataset.to_table(filter=partition_filter(part_info))
@@ -358,18 +522,12 @@ def compact_partitions(
 
         max_rows_per_file = estimate_max_rows_per_file(table, target_file_size_mb)
         max_rows_per_group = min(max_rows_per_file, target_rows_per_group)
-        # full parameter list is here:
-        # https://arrow.apache.org/docs/python/generated/pyarrow.parquet.write_table.html
-        file_options = ds.ParquetFileFormat().make_write_options(
-            compression=compression,
-            write_statistics=True,
-        )
 
         ds.write_dataset(
             data=table,
             base_dir=base_path,
             format='parquet',
-            partitioning=ds.partitioning(partition_schema, flavor='hive'),
+            partitioning=ds.partitioning(schema, flavor='hive'),
             basename_template=f'compact-{uuid.uuid4().hex}-{{i}}.parquet',
             max_rows_per_file=max_rows_per_file,
             max_rows_per_group=max_rows_per_group,

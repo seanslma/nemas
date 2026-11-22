@@ -1,4 +1,28 @@
+from zoneinfo import ZoneInfo
 from datetime import datetime
+
+
+def get_brisbane_now() -> datetime:
+    """
+    Return the current datetime in the Brisbane timezone (Australia/Brisbane).
+    """
+    return datetime.now(ZoneInfo('Australia/Brisbane'))
+
+
+def get_nem_now() -> datetime:
+    """
+    Return the current datetime in the NEM timezone (Australia/Brisbane).
+    """
+    return get_brisbane_now().replace(tzinfo=None)
+
+
+def get_nem_today() -> datetime:
+    """
+    Return the current date in the NEM timezone (Australia/Brisbane).
+    """
+    return get_brisbane_now().replace(
+        hour=0, minute=0, second=0, microsecond=0, tzinfo=None
+    )
 
 
 def get_year_month_list(

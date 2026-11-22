@@ -2,10 +2,11 @@ from .constants import (
     M5,
     M30,
     URL_BASE,
-    SPOOLEDTEMPORARYFILE_MAX_MEM_MiB,
+    SPOOLEDTEMPORARYFILE_MAX_MB,
 )
 
 from .table import (
+    TableConfig,
     get_tables,
     get_table_config,
     table_exists,
@@ -14,8 +15,9 @@ from .table import (
 __all__ = [
     'M5',
     'M30',
+    'SPOOLEDTEMPORARYFILE_MAX_MB',
     'URL_BASE',
-    'SPOOLEDTEMPORARYFILE_MAX_MEM_MiB',
+    'TableConfig',
     'get_table_config',
     'get_tables',
     'table_exists',

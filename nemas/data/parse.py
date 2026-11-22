@@ -1,4 +1,3 @@
-import re
 import logging
 import polars as pl
 import polars.selectors as cs
@@ -6,17 +5,19 @@ from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 from typing import IO
+from collections.abc import Generator
 
-import io
+import shutil
 import requests
 from contextlib import contextmanager
 from tempfile import SpooledTemporaryFile
+from urllib.parse import unquote, urlparse
 
 
 from ..config import (
     M5,
     M30,
-    SPOOLEDTEMPORARYFILE_MAX_MEM_MiB,
+    SPOOLEDTEMPORARYFILE_MAX_MB,
     get_table_config,
 )
 from ..utils import (
@@ -37,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 def standardize_params(
-    tables: list | None = None,
+    tables: str | list | None = None,
     columns: list[str] | dict[str, list[str]] | None = None,
     schemas: dict[str, dict] | None = None,
     conditions: dict[str, pl.Expr | list[tuple]] | None = None,
@@ -53,7 +54,7 @@ def standardize_params(
 
     Parameters
     ----------
-    tables : list[str] | None
+    tables : str | list[str] | None
         List of table names to read. If None, read all tables.
     columns : list[str] | dict[str, list[str]] | None
         List of columns to read, or dict of table_name -> list of columns.
@@ -141,11 +142,11 @@ def standardize_params(
     return tables, columns, schemas, conditions
 
 
-def get_source_bytes(
+def source_buffer(
     source: str | Path | IO[str] | IO[bytes] | bytes,
     *,
     session=None,
-) -> tuple[bytes, str | None]:
+) -> tuple[BytesIO, str | None]:
     """
     Normalize a local path, URL, file-like object, or raw bytes into raw bytes.
 
@@ -158,7 +159,7 @@ def get_source_bytes(
         raw_bytes = source
     elif isinstance(source, (str, Path)):
         source_str = str(source)
-        if source_str.startswith(('http://', 'https://')):
+        if source_str.lower().startswith(('http://', 'https://')):
             raw_bytes = get_html(source_str, session=session, ret_type='content')
             filename = Path(source_str).name.replace('%23', '#')
         else:
@@ -173,21 +174,25 @@ def get_source_bytes(
     else:
         raise TypeError(f'Unsupported source type: {type(source)!r}')
 
-    return raw_bytes, filename
+    return BytesIO(raw_bytes), filename
 
 
 @contextmanager
-def zip_source(
-    source: str | Path | bytes,
+def open_source(
+    source: str | Path | bytes | bytearray | IO[bytes],
     *,
     session=None,
-):
+) -> Generator[str | IO[str] | IO[bytes], None, None]:
     """
-    Normalize a local path, URL, or raw bytes into a seekable file handle or path.
+    Normalize a local path, URL, or raw bytes into a path or seekable file handle.
+
+    Support streaming from a URL into a spooled temporary file,
+    or using a local file path directly.
     """
     # Local file path (str or Path)
     if isinstance(source, Path) or (
-        isinstance(source, str) and not source.startswith(('http://', 'https://'))
+        isinstance(source, str)
+        and not source.lower().startswith(('http://', 'https://'))
     ):
         path = Path(source)
         if not path.exists():
@@ -195,15 +200,17 @@ def zip_source(
         yield str(path)
         return
 
-    # URL — Stream into binary spooled buffer
+    # URL: Stream into binary spooled buffer
     if isinstance(source, str):
+        MB_TO_BYTES = 1024 * 1024
         requester = session if session is not None else requests
         with SpooledTemporaryFile(
-            max_size=SPOOLEDTEMPORARYFILE_MAX_MEM_MiB, mode='w+b'
+            max_size=SPOOLEDTEMPORARYFILE_MAX_MB * MB_TO_BYTES,  # MB to bytes
+            mode='w+b',
         ) as f:
             with requester.get(source, stream=True) as resp:
                 resp.raise_for_status()
-                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                for chunk in resp.iter_content(chunk_size=MB_TO_BYTES):
                     f.write(chunk)
             f.seek(0)
             yield f
@@ -211,15 +218,58 @@ def zip_source(
 
     # Raw bytes
     if isinstance(source, (bytes, bytearray)):
-        yield io.BytesIO(source)
+        yield BytesIO(source)
+        return
+
+    # File-like object
+    if hasattr(source, 'read'):
+        if not source.seekable():
+            raise ValueError('Source file-like object must be seekable.')
+        yield source
         return
 
     raise TypeError(f'Unsupported source type: {type(source)}')
 
 
+def save_zip_from_buffer(
+    zip_path: str | Path | None,
+    filename: str | None,
+    buffer: BytesIO,
+):
+    # Save to disk if requested
+    if zip_path is not None and filename is not None:
+        zip_path = Path(zip_path)
+        zip_path.mkdir(parents=True, exist_ok=True)
+        out_path = zip_path / filename
+        out_path.write_bytes(buffer.getvalue())
+
+
+def save_zip_from_source(
+    zip_path: str | Path,
+    source: str | Path | IO[str] | IO[bytes] | bytes,
+    file_src: IO[bytes],
+):
+    """
+    Save zip file from web to disk.
+    """
+    if zip_path is None or not isinstance(source, str):
+        return
+
+    parsed = urlparse(source)
+    if parsed.scheme.lower() in ('http', 'https'):
+        filename = Path(unquote(parsed.path)).name
+        out_path = Path(zip_path) / filename
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        file_src.seek(0)
+        with open(out_path, 'wb') as out:
+            shutil.copyfileobj(file_src, out)
+        file_src.seek(0)
+
+
 def df_ts_to_start(
     df: pl.DataFrame,
-    table: str,
+    table: str = None,
+    ts_col: str = None,
     sample: int = 50,
 ) -> pl.DataFrame:
     """
@@ -232,8 +282,8 @@ def df_ts_to_start(
     if df.is_empty():
         return df
 
-    config = get_table_config(table)
-    ts_col = config.get('partition_column')
+    if ts_col is None:
+        ts_col = get_table_config(table).partition_column
     if ts_col is None or ts_col not in df.columns:
         return df
 
@@ -273,18 +323,18 @@ def read_zip_csv(
             .select(
                 'rid',
                 pl.col('column_1').alias('flag'),
-                pl.col('column_2').alias('grp'),
+                pl.col('column_2').alias('pkg'),
                 pl.col('column_3').alias('tbl'),
             )
             .filter(pl.col('flag').is_in(['I', 'D']))
-            .group_by(['grp', 'tbl'])
+            .group_by(['pkg', 'tbl'])
             .agg(
                 pl.col('rid').first().alias('start'),
                 pl.col('rid').last().alias('end'),
             )
-            .with_columns(pl.concat_str(['grp', 'tbl'], separator='_').alias('grp_tbl'))
-            .select(['grp_tbl', 'start', 'end'])
-            .filter(pl.lit(True) if tables is None else pl.col('grp_tbl').is_in(tables))
+            .with_columns(pl.concat_str(['pkg', 'tbl'], separator='_').alias('pkg_tbl'))
+            .select(['pkg_tbl', 'start', 'end'])
+            .filter(pl.lit(True) if tables is None else pl.col('pkg_tbl').is_in(tables))
             .collect(engine='streaming')
         )
     else:
@@ -295,7 +345,7 @@ def read_zip_csv(
                 has_header=False,
                 schema=None,
                 columns=[0, 1, 2],
-                new_columns=['rid', 'flag', 'grp', 'tbl'],
+                new_columns=['rid', 'flag', 'pkg', 'tbl'],
                 ignore_errors=True,
                 batch_size=8192 // 4,
                 # truncate_ragged_lines=True,
@@ -303,14 +353,14 @@ def read_zip_csv(
                 row_index_name='rid',
             )
             .filter(pl.col('flag').is_in(['I', 'D']))
-            .group_by(['grp', 'tbl'])
+            .group_by(['pkg', 'tbl'])
             .agg(
                 (pl.col('rid').first()).alias('start'),
                 (pl.col('rid').last()).alias('end'),
             )
-            .with_columns(pl.concat_str(['grp', 'tbl'], separator='_').alias('grp_tbl'))
-            .select(['grp_tbl', 'start', 'end'])
-            .filter(pl.lit(True) if tables is None else pl.col('grp_tbl').is_in(tables))
+            .with_columns(pl.concat_str(['pkg', 'tbl'], separator='_').alias('pkg_tbl'))
+            .select(['pkg_tbl', 'start', 'end'])
+            .filter(pl.lit(True) if tables is None else pl.col('pkg_tbl').is_in(tables))
         )
 
     # read tables
@@ -364,7 +414,7 @@ def read_zip_csv(
                 df = apply_filters(df, conditions.get(table_name, None))
         # shift timestamp to start of interval
         if ts_to_start:
-            df = df_ts_to_start(df, table_name)
+            df = df_ts_to_start(df=df, table=table_name)
         dfs[table_name] = df
 
     return dfs
@@ -372,21 +422,17 @@ def read_zip_csv(
 
 def parse_zip(
     source: str | Path | IO[str] | IO[bytes] | bytes,
-    *,
-    requests_session: requests.Session = None,
     tables: list = None,
     columns: list[str] | dict[str, list[str]] = None,
     schemas: dict[str, dict] = None,
     conditions: dict[str, pl.Expr | list[tuple]] = None,
-    zip_path: str | Path | None = None,
-    validate_params: bool = True,
     drop_metadata_columns: bool = True,
     header_to_lowercase: bool = True,
     ts_to_start: bool = False,
     lazy: bool = False,
 ) -> dict[str, pl.DataFrame]:
     """
-    Read a NEM zip file from a URL, local filepath, file-like object, or raw bytes.
+    Parse the zip file from a source (URL, local path, file-like object, or bytes)
 
     Parameters
     ----------
@@ -395,21 +441,19 @@ def parse_zip(
         - str/Path pointing to an existing file
         - file-like object (has `.read()`)
         - bytes
-    requests_session : requests.Session, optional
-        If provided, use this session for HTTP requests (e.g. for authentication).
     tables : list[str], optional
         List of table names to read. If None, read all tables.
+    columns : list[str] | dict[str, list[str]], optional
+        List of columns to read, or dict of table_name -> list of columns.
+        If None, read all columns.
     schemas : dict[str, dict], optional
         Dict of table_name -> schema dict (column_name -> polars dtype).
         If None, infer schema from the CSV.
     conditions : dict[str, pl.Expr | list[tuple]], optional
         Dict of table_name -> filter conditions. Each condition can be a polars
         expression or a list of tuples (column, operator, value).
-    zip_path : str | Path, optional
-        Where to save the zip file. If None, the zip file will not be saved.
-    validate_params : bool
-        If True, validate and standardize the `tables`, `columns`, `schemas`, and
-        `conditions` parameters.
+    drop_metadata_columns : bool
+        If True, drop the first 4 metadata columns from each table.
     header_to_lowercase : bool
         If True, convert all column names to lowercase.
     ts_to_start : bool
@@ -417,35 +461,16 @@ def parse_zip(
     lazy : bool
         If True, use lazy mode.
     """
-    raw_bytes, filename = get_source_bytes(source, session=requests_session)
-    buffer = BytesIO(raw_bytes)
-
-    # Save to disk if requested
-    if zip_path is not None and filename is not None:
-        zip_path = Path(zip_path)
-        zip_path.mkdir(parents=True, exist_ok=True)
-        save_path = zip_path / filename
-        save_path.write_bytes(buffer.getvalue())
-
-    # Standardize parameters
-    if validate_params:
-        tables, columns, schemas, conditions = standardize_params(
-            tables=tables,
-            columns=columns,
-            schemas=schemas,
-            conditions=conditions,
-            conditions_lowercase=header_to_lowercase,
-        )
-
-    # Process from the same buffer
+    # Parse the zip file from buffer or source
     data = {}
-    buffer.seek(0)
-    with ZipFile(buffer) as zf:
+    with ZipFile(source) as zf:
         for file in zf.filelist:
-            if re.search(r'.+(\.(csv|CSV))$', file.filename):
+            filename = file.filename
+            filename_lower = filename.lower()
+            if filename_lower.endswith('.csv'):
                 dfs = read_zip_csv(
                     zf,
-                    filename=file.filename,
+                    filename=filename,
                     tables=tables,
                     columns=columns,
                     schemas=schemas,
@@ -456,9 +481,9 @@ def parse_zip(
                     lazy=lazy,
                 )
                 data |= dfs
-            elif re.search(r'.+(\.(zip|ZIP))$', file.filename):
-                dat = parse_zip(
-                    zf.read(file.filename),
+            elif filename_lower.endswith('.zip'):
+                dat = read_zip(
+                    zf.read(filename),
                     tables=tables,
                     columns=columns,
                     schemas=schemas,
@@ -479,7 +504,8 @@ def read_zip(
     source: str | Path | IO[str] | IO[bytes] | bytes,
     *,
     requests_session: requests.Session = None,
-    tables: list = None,
+    spooling: bool = True,
+    tables: str | list[str] = None,
     columns: list[str] | dict[str, list[str]] = None,
     schemas: dict[str, dict] = None,
     conditions: dict[str, pl.Expr | list[tuple]] = None,
@@ -502,8 +528,14 @@ def read_zip(
         - bytes
     requests_session : requests.Session, optional
         If provided, use this session for HTTP requests (e.g. for authentication).
-    tables : list[str], optional
+    spooling : bool
+        If True, use a spooled temporary file for streaming from a URL.
+        If False, read the entire content into memory.
+    tables : str | list[str], optional
         List of table names to read. If None, read all tables.
+    columns : list[str] | dict[str, list[str]], optional
+        List of columns to read, or dict of table_name -> list of columns.
+        If None, read all columns.
     schemas : dict[str, dict], optional
         Dict of table_name -> schema dict (column_name -> polars dtype).
         If None, infer schema from the CSV.
@@ -511,7 +543,7 @@ def read_zip(
         Dict of table_name -> filter conditions. Each condition can be a polars
         expression or a list of tuples (column, operator, value).
     zip_path : str | Path, optional
-        Where to save the zip. If None, the zip will not be saved.
+        Where to save the zip file. If None, the zip file will not be saved.
     validate_params : bool
         If True, validate and standardize the `tables`, `columns`, `schemas`, and
         `conditions` parameters.
@@ -524,58 +556,50 @@ def read_zip(
     lazy : bool
         If True, use lazy mode.
     """
-    with zip_source(source, session=requests_session) as src:
-        # Save to disk if requested, only for http files
-        if zip_path is not None and (
-            isinstance(source, str) and source.startswith(('http://', 'https://'))
-        ):
-            zip_path = Path(zip_path) / Path(source).name.replace('%23', '#')
-            zip_path.write_bytes(src.read())
-            src.seek(0)
+    # Standardize parameters
+    if validate_params:
+        tables, columns, schemas, conditions = standardize_params(
+            tables=tables,
+            columns=columns,
+            schemas=schemas,
+            conditions=conditions,
+            conditions_lowercase=header_to_lowercase,
+        )
 
-        # Standardize parameters
-        if validate_params:
-            tables, columns, schemas, conditions = standardize_params(
+    if spooling:
+        with open_source(source, session=requests_session) as src:
+            # Save to disk if requested, only for http files
+            save_zip_from_source(zip_path, source, src)
+
+            # Process from the source
+            data = parse_zip(
+                source=src,
                 tables=tables,
                 columns=columns,
                 schemas=schemas,
                 conditions=conditions,
-                conditions_lowercase=header_to_lowercase,
+                drop_metadata_columns=drop_metadata_columns,
+                header_to_lowercase=header_to_lowercase,
+                ts_to_start=ts_to_start,
+                lazy=lazy,
             )
+    else:
+        buffer, filename = source_buffer(source, session=requests_session)
 
-        # Process from the same buffer
-        data = {}
-        with ZipFile(src) as zf:
-            for file in zf.filelist:
-                filename = file.filename
-                if filename.lower().endswith('.csv'):
-                    dfs = read_zip_csv(
-                        zf,
-                        filename=filename,
-                        tables=tables,
-                        columns=columns,
-                        schemas=schemas,
-                        conditions=conditions,
-                        drop_metadata_columns=drop_metadata_columns,
-                        header_to_lowercase=header_to_lowercase,
-                        ts_to_start=ts_to_start,
-                        lazy=lazy,
-                    )
-                    data |= dfs
-                elif filename.lower().endswith('.zip'):
-                    dat = read_zip(
-                        zf.read(file.filename),
-                        tables=tables,
-                        columns=columns,
-                        schemas=schemas,
-                        conditions=conditions,
-                        zip_path=None,
-                        validate_params=False,
-                        drop_metadata_columns=drop_metadata_columns,
-                        header_to_lowercase=header_to_lowercase,
-                        ts_to_start=ts_to_start,
-                        lazy=lazy,
-                    )
-                    data = merge_dicts(data, dat)
-        data = merge_dict_dfs(data)
+        # Save to disk if requested, only for http files
+        save_zip_from_buffer(zip_path, filename, buffer)
+
+        # Process from the buffer
+        buffer.seek(0)
+        data = parse_zip(
+            source=buffer,
+            tables=tables,
+            columns=columns,
+            schemas=schemas,
+            conditions=conditions,
+            drop_metadata_columns=drop_metadata_columns,
+            header_to_lowercase=header_to_lowercase,
+            ts_to_start=ts_to_start,
+            lazy=lazy,
+        )
     return data

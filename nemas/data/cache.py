@@ -3,9 +3,10 @@ import polars as pl
 from pathlib import Path
 
 from ..config import get_table_config
-from ..utils import merge_dicts, merge_dict_dfs, get_year_month_list
+from ..utils import merge_dicts, merge_dict_dfs, get_year_month_list, mem
 from .source import get_data_by_month
-from .write import write_parquet, compact_partitions
+from .partition import partition_schema_from_granularity
+from .write import upsert_partitioned
 
 
 def get_data(
@@ -70,9 +71,21 @@ def cache_data(
                     session=session,
                 )
                 for table, df in data.items():
-                    write_parquet(df, table, data_dir)
+                    # write_parquet(df, table, data_dir)
+                    upsert_partitioned(
+                        df=df,
+                        base_path=data_dir / table,
+                        key_cols=table_config.primary_key,
+                        version_col=table_config.version_column,
+                        partition_col=table_config.partition_column,
+                        partition_schema=partition_schema_from_granularity(
+                            table_config.partition_granularity
+                        ),
+                        sort_by=table_config.orderby_columns,
+                        # compression_factor=3,  # xxx
+                    )
     # compact partitions
-    compact_partitions()
+    # compact_partitions()
 
 
 if __name__ == '__main__':

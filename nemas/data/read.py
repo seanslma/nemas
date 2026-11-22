@@ -26,19 +26,30 @@ def read_data(
     end_date: str = None,
     data_dir: str = None,
     columns: list[str] = None,
-    filters: pl.Expr = None,
+    filters: str = None,
 ) -> pl.DataFrame | None:
     """
     Return table data from partitioned parquet store.
     """
+    # xxx
+    x = ''
+    if table[-1] in ('x', 's'):
+        x = table[-1]
+        table = table[:-1]
+    # xxx
     if not table_exists(table):
         raise ValueError(f'Table `{table}` not cached')
 
     table_dir = Path(data_dir) / table.lower()
+    # xxx
+    if x != '':
+        table_dir = Path(data_dir) / (table.lower() + x)
+    print(f'Looking for table `{table}` in {table_dir}')  # xxx
+    # xxx
     if not table_dir.exists():
         return None
 
-    partition_col = get_table_config(table).get('partition_col')
+    partition_col = get_table_config(table).partition_column
 
     df = read_duckdb(
         base_path=table_dir,
@@ -46,8 +57,18 @@ def read_data(
         end_date=end_date,
         partition_col=partition_col,
         data_cols=columns,
-        where_filter=filters,
+        where_filters=filters,
     ).pl()
+
+    # cast string partition cols to int
+    int_cols = []
+    if 'month' in df.columns:
+        int_cols.append(pl.col('month').cast(pl.Int64()))
+    if 'day' in df.columns:
+        int_cols.append(pl.col('day').cast(pl.Int64()))
+    if int_cols:
+        df = df.with_columns(int_cols)
+
     return df
 
 
@@ -66,19 +87,19 @@ def read_duckdb(
     materialize, or keep chaining SQL-like operations, or .fetchmany(n) /
     iterate for streaming instead of loading the full result at once.
     """
-    qry_cols = ', '.join(f"'{c}'" for c in data_cols) if data_cols else '*'
+    qry_cols = ', '.join(f'{c}' for c in data_cols) if data_cols else '*'
     where = partition_ts_filters(
         start_date=start_date,
         end_date=end_date,
-        ts_col=partition_col,
+        partition_col=partition_col,
     )
     if where_filters:
-        where += f'\n   AND ({where_filters})'
+        where += f' AND (\n    {where_filters}\n    )'
 
     query = f"""
-        SELECT {qry_cols}
-        FROM read_parquet('{base_path}/**/*.parquet', hive_partitioning = true)
-        WHERE {where}
+    SELECT {qry_cols}
+    FROM read_parquet('{base_path}/**/*.parquet', hive_partitioning = true)
+    WHERE {where}
     """
     return duckdb.sql(query)
 

@@ -8,6 +8,10 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from ..utils import (
+    get_nem_today,
+)
+
 
 class PartCol(NamedTuple):
     name: str
@@ -68,6 +72,24 @@ def partition_path(
     return path / Path(*parts)
 
 
+def partition_schema_from_granularity(
+    granularity: str,
+) -> tuple[tuple[str, pa.DataType], ...] | None:
+    """
+    Return a partition schema based on the granularity.
+    """
+    if granularity is None:
+        return None
+    elif granularity == 'year':
+        return (('year', pa.int32()),)
+    elif granularity == 'month':
+        return (('year', pa.int32()), ('month', pa.string()))
+    elif granularity == 'day':
+        return (('year', pa.int32()), ('month', pa.string()), ('day', pa.string()))
+    else:
+        raise ValueError(f'Unsupported partition granularity: {granularity}')
+
+
 def partition_info_from_path(
     file_path: str,
     partition_schema: tuple[tuple[str, pa.DataType], ...] = None,
@@ -113,44 +135,43 @@ def partition_info_from_row(
 
 def partition_cols_expr(
     partition_col: str,
-    granularity: str,
-) -> list[pl.Expr]:
-    cols = [
-        pl.col(partition_col).dt.year().alias('year'),
-    ]
-    if granularity in ('month', 'day'):
-        cols.append(
-            pl.col(partition_col).dt.day().alias('month'),
-        )
-    if granularity == 'day':
-        cols.append(
-            pl.col(partition_col).dt.day().alias('day'),
-        )
-    return cols
+    partition_schema: tuple[tuple[str, pa.DataType], ...] | None,
+) -> list[pl.Expr] | None:
+    if partition_col is None or partition_schema is None:
+        return None
+
+    cols = {
+        'year': pl.col(partition_col).dt.year().alias('year'),
+        'month': pl.col(partition_col).dt.strftime('%m').alias('month'),
+        'day': pl.col(partition_col).dt.strftime('%d').alias('day'),
+    }
+    part_cols = [cols[c] for c, _ in partition_schema]
+    return part_cols
 
 
-def partition_cols_adding(
+def add_partition_cols(
     df: pl.DataFrame,
     partition_col: str | None = None,
-    granularity: str | None = None,
+    partition_schema: tuple[tuple[str, pa.DataType], ...] | None = None,
 ) -> pl.DataFrame:
     """
     Add partition columns to dataframe
     """
-    if partition_col is None or granularity is None:
+    if partition_col is None or partition_schema is None:
         return df
     else:
-        return df.with_columns(partition_cols_expr(partition_col, granularity))
+        return df.with_columns(partition_cols_expr(partition_col, partition_schema))
 
 
 def partition_ts_filters(
     start_date: str,
-    end_date: str,
-    partition_col: str,
+    end_date: str | None,
+    partition_col: str | None,
+    partition_granularity: str,
 ) -> str:
     """
-    Generate a SQL WHERE clause for filtering year/month partitions
-    and the timestamp column.
+    Generate a SQL WHERE clause for filtering year/month/day partitions
+    and the timestamp column. start_date is inclusive, end_date is exclusive.
     """
     if partition_col is None:
         return 'True'
@@ -158,36 +179,42 @@ def partition_ts_filters(
     # convert to datetime
     start_ts = datetime.strptime(start_date, '%Y-%m-%d')
     if end_date is None:
-        end_ts = datetime.now() + timedelta(days=1)
+        end_ts = get_nem_today() + timedelta(days=1)
     else:
         end_ts = datetime.strptime(end_date, '%Y-%m-%d')
 
-    # get year/month start/end
-    start_year = start_ts.year
-    start_month = start_ts.month
-    end_year = (end_ts - timedelta(milliseconds=1)).year
-    end_month = (end_ts - timedelta(milliseconds=1)).month
+    # end is exclusive, so the last included moment is just before end_ts
+    last_ts = end_ts - timedelta(milliseconds=1)
+    sy, sm, sd = start_ts.year, start_ts.strftime('%m'), start_ts.strftime('%d')
+    ey, em, ed = last_ts.year, last_ts.strftime('%m'), last_ts.strftime('%d')
 
-    # create filter for year/month partitions
-    if start_year == end_year:
-        part_filter = f"""
-            year = {start_year}
-            AND month >= {start_month}
-            AND month <= {end_month}
-        """
-    elif start_year == end_year - 1:
-        part_filter = f"""
-            (year = {start_year} AND month >= {start_month})
-            OR (year = {end_year} AND month <= {end_month})
-        """
+    if partition_granularity == 'year':
+        lower = f'year >= {sy}'
+        upper = f'year < {ey}'
+    elif partition_granularity == 'month':
+        lower = f"(year > {sy} OR (year = {sy} AND month >= '{sm}'))"
+        upper = f"(year < {ey} OR (year = {ey} AND month <= '{em}'))"
+    elif partition_granularity == 'day':
+        lower = (
+            f'(year > {sy}'
+            f" OR (year = {sy} AND month > '{sm}')"
+            f" OR (year = {sy} AND month = '{sm}' AND day >= '{sd}'))"
+        )
+        upper = (
+            f'(year < {ey}'
+            f" OR (year = {ey} AND month < '{em}')"
+            f" OR (year = {ey} AND month = '{em}' AND day <= '{ed}'))"
+        )
     else:
-        part_filter = f"""
-            (year = {start_year} AND month >= {start_month})
-            OR (year > {start_year} AND year < {end_year})
-            OR (year = {end_year} AND month <= {end_month})
-        """
+        raise ValueError(
+            f'Unsupported partition_granularity: {partition_granularity!r} '
+            "(expected 'year', 'month' or 'day')"
+        )
+    part_filter = f'{lower} AND {upper}'
 
-    # timestamp filter for the ts_col
-    ts_filter = f"{partition_col} >= '{start_date}' AND {partition_col} < '{end_date}'"
+    ts_filter = (
+        f"{partition_col} >= '{start_ts:%Y-%m-%d}' "
+        f"AND {partition_col} < '{end_ts:%Y-%m-%d}'"
+    )
 
-    return f'({part_filter}) AND ({ts_filter})'
+    return f'({part_filter}) AND (\n    {ts_filter}\n    )'

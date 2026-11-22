@@ -2,9 +2,10 @@ import requests
 import polars as pl
 from pathlib import Path
 
+from ..config import TableConfig
 from ..utils import merge_dicts
 from .web import get_url
-from .parse import parse_zip
+from .parse import read_zip
 
 
 FILEPATH_TEMPLATE = {
@@ -67,7 +68,7 @@ def get_table_files(
 
 
 def get_sources(
-    table_config: dict,
+    table_config: TableConfig,
     year: int,
     month: int,
     data_dir: str = None,
@@ -76,7 +77,7 @@ def get_sources(
     """
     Get list of source files from local or website urls.
     """
-    file_mask = table_config['file_mask']
+    file_mask = table_config.file_mask
     source_type = 'mmsdm'  # TODO: hardcoded for now, but could be made configurable
     filepath = get_filepath(
         source_type=source_type,
@@ -109,7 +110,7 @@ def get_sources(
 
 
 def get_data_by_month(
-    table_config: str,
+    table_config: TableConfig,
     year: int,
     month: int,
     ts_to_start: bool = False,
@@ -126,8 +127,12 @@ def get_data_by_month(
         zip_path = None
         if save_zip and data_dir is not None:
             zip_path = Path(data_dir) / f'_mmsdm/{year}/{month:02}'  # FIXME: hardcoded
-        dat = parse_zip(
-            source, requests_session=session, zip_path=zip_path, ts_to_start=ts_to_start
+        dat = read_zip(
+            source,
+            requests_session=session,
+            tables=table_config.name,
+            zip_path=zip_path,
+            ts_to_start=ts_to_start,
         )
         data = merge_dicts(data, dat)
     return data

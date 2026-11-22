@@ -52,7 +52,7 @@ def get_html(
     ret_type: Literal['text', 'content'] = 'text',
     cache: bool = False,
 ) -> str | bytes:
-    resp = (session or requests).get(url, timeout=16)
+    resp = (session or requests).get(url, timeout=30)
     resp.raise_for_status()
     return resp.text if ret_type == 'text' else resp.content
 
