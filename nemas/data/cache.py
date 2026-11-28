@@ -82,20 +82,6 @@ def cache_data(
                             table_config.partition_granularity
                         ),
                         sort_by=table_config.orderby_columns,
-                        # compression_factor=3,  # xxx
                     )
     # compact partitions
     # compact_partitions()
-
-
-if __name__ == '__main__':
-    # Example usage:
-    #
-    # write_nem_zip(
-    #     zip_path=Path("raw/DISPATCHPRICE/2026/07/20/PUBLIC_DISPATCHPRICE_202607201205.zip"),
-    #     table_name="DISPATCHPRICE",
-    #     raw_archive_dir=Path("raw"),
-    #     scratch_dir=Path("scratch"),
-    #     ase_dir=Path("parquet"),
-    # )
-    pass

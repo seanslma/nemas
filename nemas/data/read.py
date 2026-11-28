@@ -31,31 +31,21 @@ def read_data(
     """
     Return table data from partitioned parquet store.
     """
-    # xxx
-    x = ''
-    if table[-1] in ('x', 's'):
-        x = table[-1]
-        table = table[:-1]
-    # xxx
     if not table_exists(table):
         raise ValueError(f'Table `{table}` not cached')
 
     table_dir = Path(data_dir) / table.lower()
-    # xxx
-    if x != '':
-        table_dir = Path(data_dir) / (table.lower() + x)
-    print(f'Looking for table `{table}` in {table_dir}')  # xxx
-    # xxx
     if not table_dir.exists():
         return None
 
-    partition_col = get_table_config(table).partition_column
+    config = get_table_config(table)
 
     df = read_duckdb(
         base_path=table_dir,
         start_date=start_date,
         end_date=end_date,
-        partition_col=partition_col,
+        partition_col=config.partition_column,
+        partition_granularity=config.partition_granularity,
         data_cols=columns,
         where_filters=filters,
     ).pl()
@@ -77,6 +67,7 @@ def read_duckdb(
     start_date: str,
     end_date: str,
     partition_col: str,
+    partition_granularity: str,
     data_cols: list[str] | None = None,
     where_filters: str | None = None,
 ) -> duckdb.DuckDBPyRelation:
@@ -92,6 +83,7 @@ def read_duckdb(
         start_date=start_date,
         end_date=end_date,
         partition_col=partition_col,
+        partition_granularity=partition_granularity,
     )
     if where_filters:
         where += f' AND (\n    {where_filters}\n    )'

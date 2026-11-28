@@ -1,3 +1,4 @@
+import logging
 import requests
 import polars as pl
 from pathlib import Path
@@ -25,6 +26,8 @@ FILENAME_TEMPLATE = {
     'archive': '',
     'current': '',
 }
+
+logger = logging.getLogger(__name__)
 
 
 def get_filepath(
@@ -123,7 +126,7 @@ def get_data_by_month(
     """
     data = {}
     for source in get_sources(table_config, year, month, data_dir, session):
-        print(f'Processing {source}...')  # xxx
+        logger.info(f'Processing: {source}')
         zip_path = None
         if save_zip and data_dir is not None:
             zip_path = Path(data_dir) / f'_mmsdm/{year}/{month:02}'  # FIXME: hardcoded

@@ -1,6 +1,6 @@
 import polars as pl
-from datetime import date
 from nemas.data import get_url, read_zip
+from nemas.utils import get_nem_today
 
 
 def get_latest_pd7day_rrp():
@@ -23,7 +23,7 @@ def get_latest_pd7day_rrp():
         conditions={
             'pd7day_pricesolution': (
                 (pl.col('regionid') == 'NSW1')
-                & (pl.col('interval_datetime').dt.date() == date.today())
+                & (pl.col('interval_datetime').dt.date() == get_nem_today())
                 & (pl.col('rrp') > 60)
             )
         },
@@ -34,10 +34,10 @@ def get_latest_pd7day_rrp():
 
 
 if __name__ == '__main__':
-    import time
+    from nemas.utils import tim
 
-    t0 = time.time()
+    tim()
     df = get_latest_pd7day_rrp()
-    print(f'time: {time.time() - t0:.3f} seconds')
+    tim('get latest pd7day rrp')
 
     print(df)

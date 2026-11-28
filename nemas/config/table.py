@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-log = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 
 NEMWEB_TABLE_CONFIG = 'NEMWEB_TABLE_CONFIG'
@@ -62,12 +62,7 @@ TABLE_CONFIGS = {
     },
     'dispatch_unit_solution': {
         'file_mask': 'DISPATCHLOAD',
-        'primary_key': [
-            'duid',
-            'intervention',
-            'runno',
-            'settlementdate',
-        ],
+        'primary_key': ['duid', 'intervention', 'runno', 'settlementdate'],
         'version_column': 'lastchanged',
         'partition_column': 'settlementdate',
         'partition_granularity': 'month',
@@ -75,10 +70,7 @@ TABLE_CONFIGS = {
     },
     'dispatch_unit_scada': {
         'file_mask': 'DISPATCH_UNIT_SCADA',
-        'primary_key': [
-            'duid',
-            'settlementdate',
-        ],
+        'primary_key': ['duid', 'settlementdate'],
         'version_column': 'lastchanged',
         'partition_column': 'settlementdate',
         'partition_granularity': 'month',
@@ -387,7 +379,7 @@ def load_table_configs() -> dict[str, TableConfig]:
             )
         for name, cfg in load_json(path).items():
             action = 'override' if name.lower() in raw else 'add'
-            log.info('User config: %s table %s', action, name)
+            logger.info('User config: %s table %s', action, name)
             raw[name.lower()] = cfg  # table-level replace
 
     # validate everything once, up front

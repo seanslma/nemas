@@ -248,6 +248,7 @@ def save_zip_from_source(
     zip_path: str | Path,
     source: str | Path | IO[str] | IO[bytes] | bytes,
     file_src: IO[bytes],
+    overwrite: bool = False,
 ):
     """
     Save zip file from web to disk.
@@ -259,6 +260,9 @@ def save_zip_from_source(
     if parsed.scheme.lower() in ('http', 'https'):
         filename = Path(unquote(parsed.path)).name
         out_path = Path(zip_path) / filename
+        if not overwrite and out_path.exists():
+            logger.info(f'Skip saving zip file. File already exists: {out_path}')
+            return
         out_path.parent.mkdir(parents=True, exist_ok=True)
         file_src.seek(0)
         with open(out_path, 'wb') as out:
